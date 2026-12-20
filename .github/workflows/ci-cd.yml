@@ -99,12 +99,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # - name: Compute image metadata          #De-Buging
-      #   id: meta
-      #   run: |
-      #     SHORT_SHA=$(git rev-parse --short HEAD)
-      #     echo "image_tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-      #     echo "repo_name=jerney-${{ matrix.component }}" >> "$GITHUB_OUTPUT"
+      - name: Compute image metadata          #De-Buging
+        id: meta
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "image_tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "repo_name=jerney-${{ matrix.component }}" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials (OIDC)
         if: github.event_name != 'pull_request'
