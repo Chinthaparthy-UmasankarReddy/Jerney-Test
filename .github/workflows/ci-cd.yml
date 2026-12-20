@@ -99,12 +99,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # - name: Compute image metadata          #De-Buging
-      #   id: meta
-      #   run: |
-      #     SHORT_SHA=$(git rev-parse --short HEAD)
-      #     echo "image_tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-      #     echo "repo_name=jerney-${{ matrix.component }}" >> "$GITHUB_OUTPUT"
+      - name: Compute image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          test -n "$SHORT_SHA"
+          echo "image_tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "repo_name=jerney-${{ matrix.component }}" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials (OIDC)
         if: github.event_name != 'pull_request'
@@ -122,7 +123,7 @@ jobs:
         if: github.event_name != 'pull_request'
         id: check-ecr
         run: |
-          REPO="jerney-${{ matrix.component }}"
+          REPO="${{ steps.meta.outputs.repo_name }}"
           TAG="${{ steps.meta.outputs.image_tag }}"
           if aws ecr describe-images \
               --repository-name "$REPO" \
@@ -146,7 +147,7 @@ jobs:
           file: ./${{ matrix.component }}/Dockerfile
           push: false
           load: true
-          tags: jerney-${{ matrix.component }}:${{ steps.meta.outputs.image_tag }}
+          tags: ${{ steps.meta.outputs.repo_name }}:${{ steps.meta.outputs.image_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -158,13 +159,12 @@ jobs:
           file: ./${{ matrix.component }}/Dockerfile
           push: true
           tags: |
-            ${{ env.ECR_REGISTRY }}/jerney-${{ matrix.component }}:${{ steps.meta.outputs.image_tag }}
-            ${{ env.ECR_REGISTRY }}/jerney-${{ matrix.component }}:${{ github.ref_name }}
+            ${{ env.ECR_REGISTRY }}/${{ steps.meta.outputs.repo_name }}:${{ steps.meta.outputs.image_tag }}
+            ${{ env.ECR_REGISTRY }}/${{ steps.meta.outputs.repo_name }}:${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: true
           sbom: true
-
   # ==============================================================
   # STAGE 4: Container Image Scanning (Trivy)
   # ==============================================================
