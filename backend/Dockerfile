@@ -9,7 +9,7 @@ FROM node:20-alpine AS production
 
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 
-RUN apk --no-cache add dumb-init=1.2.5-r3 \
+RUN apk --no-cache upgrade && apk --no-cache add dumb-init=1.2.5-r3 \
   && rm -rf /usr/local/lib/node_modules/npm \
            /usr/local/bin/npm \
            /usr/local/bin/npx \
