@@ -200,7 +200,7 @@ spec:
               echo "DB is ready!"
       containers:
         - name: backend
-          image: ghcr.io/iam-veeramalla/Jerney/jerney-backend:75da1da
+          image: 642433525364.dkr.ecr.ap-south-1.amazonaws.com/jerney-backend:ccf557c
           ports:
             - containerPort: 5000
               protocol: TCP
@@ -307,7 +307,7 @@ spec:
           effect: "NoSchedule"
       containers:
         - name: frontend
-          image: ghcr.io/iam-veeramalla/Jerney/jerney-frontend:75da1da
+          image: 642433525364.dkr.ecr.ap-south-1.amazonaws.com/jerney-frontend:ccf557c
           ports:
             - containerPort: 8080
               protocol: TCP
