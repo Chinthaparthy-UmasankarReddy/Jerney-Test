@@ -1,0 +1,303 @@
+# ==============================================================
+# Jerney - DevSecOps CI/CD Pipeline (ECR OIDC + GitOps Repo)
+# ==============================================================
+name: Jerney DevSecOps Pipeline
+
+on:
+  push:
+    branches: ["*"]
+  pull_request:
+    branches: ["*"]
+
+# Least-privilege default permissions; OIDC requested only where needed
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com
+  GITOPS_REPO: ${{ vars.GITOPS_REPO }}          # e.g. my-org/jerney-gitops
+  GITOPS_BRANCH: main
+  GITOPS_MANIFEST_PATH: k8s/jerney.yaml
+
+jobs:
+  # ==============================================================
+  # STAGE 1: Linting
+  # ==============================================================
+  lint:
+    name: "🔍 Lint Code"
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "${{ matrix.component }}/package-lock.json"
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.component }}
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: ${{ matrix.component }}
+        run: npm run lint
+
+  # ==============================================================
+  # STAGE 2: Software Composition Analysis (SCA)
+  # ==============================================================
+  sca:
+    name: "🛡️ Dependency Audit"
+    runs-on: ubuntu-latest
+    needs: lint
+    strategy:
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "${{ matrix.component }}/package-lock.json"
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.component }}
+        run: npm ci
+
+      - name: npm audit
+        working-directory: ${{ matrix.component }}
+        run: npm audit --audit-level=high || true
+
+  # ==============================================================
+  # STAGE 3: Check ECR & Build/Push Container Images (OIDC)
+  # ==============================================================
+  build:
+    name: "🐳 Check & Push ${{ matrix.component }} to ECR"
+    runs-on: ubuntu-latest
+    needs: sca
+    permissions:
+      contents: read
+      id-token: write # Required for AWS OIDC
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      repo_name: ${{ steps.meta.outputs.repo_name }}
+    strategy:
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "image_tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "repo_name=jerney-${{ matrix.component }}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        if: github.event_name != 'pull_request'
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Check if image tag already exists in ECR
+        if: github.event_name != 'pull_request'
+        id: check-ecr
+        run: |
+          REPO="jerney-${{ matrix.component }}"
+          TAG="${{ steps.meta.outputs.image_tag }}"
+          if aws ecr describe-images \
+              --repository-name "$REPO" \
+              --image-ids imageTag="$TAG" \
+              --region "${{ env.AWS_REGION }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Image ${REPO}:${TAG} already exists in ECR — skipping push."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Image ${REPO}:${TAG} not found in ECR — will build and push."
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (PR validation only)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.component }}
+          file: ./${{ matrix.component }}/Dockerfile
+          push: false
+          load: true
+          tags: jerney-${{ matrix.component }}:${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push image to ECR
+        if: github.event_name != 'pull_request' && steps.check-ecr.outputs.exists == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.component }}
+          file: ./${{ matrix.component }}/Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/jerney-${{ matrix.component }}:${{ steps.meta.outputs.image_tag }}
+            ${{ env.ECR_REGISTRY }}/jerney-${{ matrix.component }}:${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+  # ==============================================================
+  # STAGE 4: Container Image Scanning (Trivy)
+  # ==============================================================
+  image-scan:
+    name: "🔬 Scan ${{ matrix.component }} Image"
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    needs: build
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build local image for PR scan
+        if: github.event_name == 'pull_request'
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          docker build -t jerney-${{ matrix.component }}:${SHORT_SHA} ./${{ matrix.component }}
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ github.event_name == 'pull_request' && format('jerney-{0}:{1}', matrix.component, github.sha) || format('{0}/jerney-{1}:{2}', env.ECR_REGISTRY, matrix.component, needs.build.outputs.image_tag) }}
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+          timeout: "10m"
+
+  # ==============================================================
+  # STAGE 5: IaC Security Scan (Checkov)
+  # ==============================================================
+  iac-scan:
+    name: "🏗️ IaC Security Scan"
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    needs: lint
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Checkov on Terraform
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform/
+          framework: terraform
+          soft_fail: false
+          skip_check: CKV_AWS_39,CKV_AWS_58
+          output_format: cli
+
+      - name: Run Checkov on Kubernetes manifests
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: k8s/
+          framework: kubernetes
+          soft_fail: true
+          output_format: cli
+
+  # ==============================================================
+  # STAGE 6: Dockerfile Lint (Hadolint)
+  # ==============================================================
+  dockerfile-lint:
+    name: "📋 Dockerfile Lint"
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: ${{ matrix.component }}/Dockerfile
+          failure-threshold: warning
+
+  # ==============================================================
+  # STAGE 7: Update GitOps Repository Manifest
+  # Runs only on push to main (not PRs or feature branches)
+  # ==============================================================
+  update-gitops:
+    name: "🚀 Update GitOps Repo"
+    runs-on: ubuntu-latest
+    needs: [build, image-scan]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout GitOps repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          ref: ${{ env.GITOPS_BRANCH }}
+          token: ${{ secrets.GITOPS_REPO_TOKEN }}
+
+      - name: Update K8s manifest with ECR image tags
+        run: |
+          IMAGE_TAG=$(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD 2>/dev/null || echo "${{ needs.build.outputs.image_tag }}")
+          TAG="${{ needs.build.outputs.image_tag }}"
+          MANIFEST="${{ env.GITOPS_MANIFEST_PATH }}"
+
+          BACKEND_IMG="${{ env.ECR_REGISTRY }}/jerney-backend:${TAG}"
+          FRONTEND_IMG="${{ env.ECR_REGISTRY }}/jerney-frontend:${TAG}"
+
+          BACKEND_LINE=$(awk '/- name: backend/{found=1} found && /image:/{print NR; exit}' "$MANIFEST")
+          FRONTEND_LINE=$(awk '/- name: frontend/{found=1} found && /image:/{print NR; exit}' "$MANIFEST")
+
+          test -n "$BACKEND_LINE" && sed -i "${BACKEND_LINE}s|.*|          image: ${BACKEND_IMG}|" "$MANIFEST"
+          test -n "$FRONTEND_LINE" && sed -i "${FRONTEND_LINE}s|.*|          image: ${FRONTEND_IMG}|" "$MANIFEST"
+
+          grep -n "image:" "$MANIFEST"
+
+      - name: Commit and push to GitOps repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${{ env.GITOPS_MANIFEST_PATH }}"
+          git diff --cached --quiet || git commit -m "chore(gitops): update jerney images to ${{ needs.build.outputs.image_tag }}"
+          git push origin "${{ env.GITOPS_BRANCH }}"
