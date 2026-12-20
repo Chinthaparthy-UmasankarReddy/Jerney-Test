@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION: us-east-1
+  AWS_REGION: ap-south-1
   ECR_REGISTRY: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com
   GITOPS_REPO: ${{ vars.GITOPS_REPO }}          # e.g. my-org/jerney-gitops
   GITOPS_BRANCH: main
